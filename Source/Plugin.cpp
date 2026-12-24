@@ -218,7 +218,7 @@ static float findPitch (const std::vector<float>& x, int start, int len, double 
 
 
 // ---------- Stage 3: find samples that fit the kick ----------
-struct Sound { std::vector<float> raw, low; float pitch = 0, seconds = 0, lowShare = 0; };
+struct Sound { std::vector<float> raw, low; float pitch = 0, seconds = 0, lowShare = 0, bodyShare = 0; };
 
 static bool loadSound (const File& f, double rate, Sound& s)
 {
@@ -250,6 +250,14 @@ static bool loadSound (const File& f, double rate, Sound& s)
     for (int i = 0; i < m; ++i) if (std::abs (s.raw[(size_t) i]) > 0.05f * peak) last = i;
     s.seconds = (float) (last / rate);
     s.lowShare = (float) jmin (1.0, lows / all);
+    {
+        auto body = s.raw;
+        IIRFilter lp; lp.setCoefficients (IIRCoefficients::makeLowPass (rate, 500.0));
+        lp.processSamples (body.data(), m);
+        double e = 0;
+        for (float v : body) e += v * v;
+        s.bodyShare = (float) jmin (1.0, e / all);
+    }
     s.pitch = findPitch (s.low, (int) (0.05 * rate), (int) (0.08 * rate), rate);
     return peak > 0.001f;
 }
@@ -278,6 +286,17 @@ static int rate100 (const Sound& kick, const Sound& s, bool mid, float wantedSec
     score += jlimit (0.0f, 30.0f, (float) (both / apart - 0.5) * 40.0f);
     score += jmax (0.0f, 30.0f - 60.0f * std::abs (s.seconds - wantedSeconds));
     return roundToInt (score);
+}
+
+// only files named (or filed) as bass, and not loops, effects or drums
+static bool looksLikeBass (const File& f, const File& root)
+{
+    const auto path = (root.getFileName() + "/" + f.getRelativePathFrom (root)).toLowerCase();
+    const auto name = f.getFileName().toLowerCase();
+    if (! (path.contains ("bass") || path.contains ("808") || name.contains ("sub"))) return false;
+    for (auto* bad : { "loop", "fx", "kick", "hat", "snare", "clap", "drum", "fill", "ambian", "vocal" })
+        if (name.contains (bad)) return false;
+    return true;
 }
 
 class Finder : public Component, public ListBoxModel, public FileDragAndDropTarget,
@@ -389,7 +408,8 @@ private:
         {
             if (threadShouldExit() || done >= 3000) return;
             Sound s;
-            if (f != kickFile && loadSound (f, rate, s))
+            if (f != kickFile && looksLikeBass (f, folder) && loadSound (f, rate, s)
+                && (mid ? s.bodyShare > 0.4f && s.lowShare < 0.85f : s.lowShare > 0.5f && s.pitch > 0))
             {
                 const ScopedLock l (lock);
                 hits.push_back ({ f, rate100 (kick, s, mid, wanted), noteName (s.pitch) });
@@ -405,7 +425,8 @@ private:
             std::stable_sort (hits.begin(), hits.end(), [] (const Hit& a, const Hit& b) { return a.score > b.score; });
             shown.assign (hits.begin(), hits.begin() + (long) jmin (hits.size(), (size_t) 10));
         }
-        status = String (finished ? "Xong: " : "Dang quet: ") + String (done.load()) + " file. Bam de nghe, keo ra FL.";
+        status = String (finished ? "Xong: " : "Dang quet: ") + String (done.load()) + " file, " + String ((int) hits.size())
+                 + (mid ? " bass mid hop le" : " sub hop le") + ". Bam de nghe, keo ra FL.";
         list.updateContent(); list.repaint(); repaint();
         if (finished) stopTimer();
     }
