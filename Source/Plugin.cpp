@@ -22,6 +22,14 @@ public:
     std::vector<float> capKick, capBass;
     int capPos = 0, scopePos = 0;
     double sampleRate() const { return rate; }
+    SpinLock previewLock;
+    AudioBuffer<float> preview;
+    int previewPos = 0;
+    void play (AudioBuffer<float>& b)
+    {
+        const SpinLock::ScopedLockType l (previewLock);
+        std::swap (preview, b); previewPos = 0;
+    }
 
     KickBass() : AudioProcessor (BusesProperties()
           .withInput ("Bass", AudioChannelSet::stereo(), true)
@@ -142,6 +150,13 @@ public:
                 for (int c = 0; c < 2; ++c)
                     main.setSample (c, i, out[c] + high[c] * midG);
         }
+        {
+            const SpinLock::ScopedTryLockType l (previewLock);
+            if (l.isLocked())
+                for (int i = 0; i < main.getNumSamples() && previewPos < preview.getNumSamples(); ++i, ++previewPos)
+                    for (int c = 0; c < 2; ++c)
+                        main.addSample (c, i, preview.getSample (0, previewPos));
+        }
         meter = maxDuck;
         hasKick = kickPeak > 0.001f;
     }
@@ -201,10 +216,219 @@ static float findPitch (const std::vector<float>& x, int start, int len, double 
     return 0;
 }
 
-class Editor : public AudioProcessorEditor, private Timer
+
+// ---------- Stage 3: find samples that fit the kick ----------
+struct Sound { std::vector<float> raw, low; float pitch = 0, seconds = 0, lowShare = 0; };
+
+static bool loadSound (const File& f, double rate, Sound& s)
+{
+    AudioFormatManager fm; fm.registerBasicFormats();
+    std::unique_ptr<AudioFormatReader> r (fm.createReaderFor (f));
+    if (r == nullptr || r->lengthInSamples < 256) return false;
+    const int n = (int) jmin (r->lengthInSamples, (int64) (r->sampleRate * 3.0));
+    AudioBuffer<float> in (2, n);
+    r->read (&in, 0, n, 0, true, true);
+    in.addFrom (0, 0, in, 1, 0, n); in.applyGain (0, 0, n, 0.5f);
+    const double ratio = r->sampleRate / rate;
+    const int m = (int) ((n - 8) / ratio);
+    s.raw.assign ((size_t) m, 0.0f);
+    LagrangeInterpolator ip;
+    ip.process (ratio, in.getReadPointer (0), s.raw.data(), m);
+    s.low = s.raw;
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        IIRFilter lp; lp.setCoefficients (IIRCoefficients::makeLowPass (rate, 180.0));
+        lp.processSamples (s.low.data(), m);
+    }
+    float peak = 0; double all = 1.0e-9, lows = 0;
+    for (int i = 0; i < m; ++i)
+    {
+        peak = jmax (peak, std::abs (s.raw[(size_t) i]));
+        all += s.raw[(size_t) i] * s.raw[(size_t) i]; lows += s.low[(size_t) i] * s.low[(size_t) i];
+    }
+    int last = 0;
+    for (int i = 0; i < m; ++i) if (std::abs (s.raw[(size_t) i]) > 0.05f * peak) last = i;
+    s.seconds = (float) (last / rate);
+    s.lowShare = (float) jmin (1.0, lows / all);
+    s.pitch = findPitch (s.low, (int) (0.05 * rate), (int) (0.08 * rate), rate);
+    return peak > 0.001f;
+}
+
+static String noteName (float hz)
+{
+    return hz > 0 ? MidiMessage::getMidiNoteName (roundToInt (69 + 12 * std::log2 (hz / 440.0f)), true, false, 3) : String ("?");
+}
+
+// 0..100: note match + low-end survival and length (sub), or little low end (mid)
+static int rate100 (const Sound& kick, const Sound& s, bool mid, float wantedSeconds)
+{
+    float score = 10;
+    if (kick.pitch > 0 && s.pitch > 0)
+    {
+        const int d = ((roundToInt (12 * std::log2 (s.pitch / kick.pitch)) % 12) + 12) % 12;
+        score = d == 0 ? 40.0f : (d == 5 || d == 7) ? 28.0f : (d == 3 || d == 4 || d == 8 || d == 9) ? 10.0f : 0.0f;
+    }
+    if (mid) return roundToInt (score + 60.0f * (1.0f - s.lowShare));
+    double both = 0, apart = 1.0e-9;
+    for (size_t i = 0; i < jmin (kick.low.size(), s.low.size()); ++i)
+    {
+        const double a = kick.low[i], b = s.low[i];
+        both += (a + b) * (a + b); apart += a * a + b * b;
+    }
+    score += jlimit (0.0f, 30.0f, (float) (both / apart - 0.5) * 40.0f);
+    score += jmax (0.0f, 30.0f - 60.0f * std::abs (s.seconds - wantedSeconds));
+    return roundToInt (score);
+}
+
+class Finder : public Component, public ListBoxModel, public FileDragAndDropTarget,
+               private Thread, private Timer
 {
 public:
-    explicit Editor (KickBass& p) : AudioProcessorEditor (p), proc (p)
+    struct Hit { File file; int score; String note; };
+
+    explicit Finder (KickBass& p) : Thread ("scan"), proc (p)
+    {
+        for (auto* c : std::initializer_list<Component*> { &pickKick, &pickFolder, &midMode, &back, &list })
+            addAndMakeVisible (c);
+        list.setModel (this);
+        list.setRowHeight (30);
+        back.onClick = [this] { setVisible (false); };
+        midMode.onClick = [this] { scan(); };
+        pickKick.onClick = [this] { choose (false); };
+        pickFolder.onClick = [this] { choose (true); };
+        kickFile = File (proc.params.state.getProperty ("kickFile", "").toString());
+        folder = File (proc.params.state.getProperty ("folder", "").toString());
+    }
+    ~Finder() override { stopThread (4000); }
+
+    void resized() override
+    {
+        pickKick.setBounds (20, 12, 110, 28);
+        pickFolder.setBounds (140, 12, 140, 28);
+        midMode.setBounds (290, 12, 150, 28);
+        back.setBounds (540, 12, 100, 28);
+        list.setBounds (20, 100, 620, 385);
+    }
+    void paint (Graphics& g) override
+    {
+        g.fillAll (Colour (0xff17191f));
+        g.setColour (Colours::white);
+        g.drawText ("Kick: " + (kickFile.existsAsFile() ? kickFile.getFileName() : String ("(keo file kick vao day)")), 20, 46, 620, 20, Justification::left);
+        g.drawText (status, 20, 70, 620, 20, Justification::left);
+    }
+
+    bool isInterestedInFileDrag (const StringArray&) override { return true; }
+    void filesDropped (const StringArray& files, int, int) override
+    {
+        const File f (files[0]);
+        if (f.isDirectory()) folder = f; else kickFile = f;
+        scan();
+    }
+
+    int getNumRows() override { return (int) shown.size(); }
+    void paintListBoxItem (int row, Graphics& g, int w, int h, bool selected) override
+    {
+        if (row >= (int) shown.size()) return;
+        const auto& hit = shown[(size_t) row];
+        g.fillAll (selected ? Colour (0xff35506a) : Colour (0xff0e1014));
+        g.setColour (Colours::white);
+        g.drawText (String (hit.score) + " diem   " + hit.note + "   " + hit.file.getFileName(), 8, 0, w - 16, h, Justification::left);
+    }
+    var getDragSourceDescription (const SparseSet<int>& rows) override
+    {
+        return rows.size() > 0 && rows[0] < (int) shown.size() ? var (shown[(size_t) rows[0]].file.getFullPathName()) : var();
+    }
+    void listBoxItemClicked (int row, const MouseEvent&) override
+    {
+        Sound k, s;
+        if (row >= (int) shown.size() || ! loadSound (kickFile, proc.sampleRate(), k)
+            || ! loadSound (shown[(size_t) row].file, proc.sampleRate(), s)) return;
+        const int n = (int) jmax (k.raw.size(), s.raw.size());
+        AudioBuffer<float> mix (1, n); mix.clear();
+        for (size_t i = 0; i < k.raw.size(); ++i) mix.addSample (0, (int) i, 0.6f * k.raw[i]);
+        for (size_t i = 0; i < s.raw.size(); ++i) mix.addSample (0, (int) i, 0.5f * s.raw[i]);
+        proc.play (mix);
+    }
+
+private:
+    void choose (bool wantFolder)
+    {
+        chooser = std::make_unique<FileChooser> (wantFolder ? "Chon thu muc sample" : "Chon kick",
+                                                 wantFolder ? folder : kickFile, wantFolder ? "" : "*.wav;*.aif;*.aiff;*.flac");
+        const int flags = FileBrowserComponent::openMode
+                        | (wantFolder ? FileBrowserComponent::canSelectDirectories : FileBrowserComponent::canSelectFiles);
+        chooser->launchAsync (flags, [this, wantFolder] (const FileChooser& c) {
+            const auto f = c.getResult();
+            if (f == File()) return;
+            (wantFolder ? folder : kickFile) = f;
+            scan();
+        });
+    }
+    void scan()
+    {
+        stopThread (4000);
+        proc.params.state.setProperty ("kickFile", kickFile.getFullPathName(), nullptr);
+        proc.params.state.setProperty ("folder", folder.getFullPathName(), nullptr);
+        shown.clear(); list.updateContent(); repaint();
+        if (! kickFile.existsAsFile() || ! folder.isDirectory()) { status = "Can chon ca kick va thu muc"; return; }
+        double bpm = 130;
+        if (auto* ph = proc.getPlayHead())
+            if (auto pos = ph->getPosition())
+                if (auto t = pos->getBpm()) bpm = jmax (40.0, *t);
+        wanted = (float) (60.0 / bpm * proc.params.getRawParameterValue ("release")->load() / 100.0);
+        mid = midMode.getToggleState();
+        rate = proc.sampleRate();
+        hits.clear(); done = 0; status = "Dang quet...";
+        startThread(); startTimerHz (4);
+    }
+    void run() override
+    {
+        Sound kick;
+        if (! loadSound (kickFile, rate, kick)) return;
+        for (const auto& f : folder.findChildFiles (File::findFiles, true, "*.wav;*.aif;*.aiff;*.flac"))
+        {
+            if (threadShouldExit() || done >= 3000) return;
+            Sound s;
+            if (f != kickFile && loadSound (f, rate, s))
+            {
+                const ScopedLock l (lock);
+                hits.push_back ({ f, rate100 (kick, s, mid, wanted), noteName (s.pitch) });
+            }
+            ++done;
+        }
+    }
+    void timerCallback() override
+    {
+        const bool finished = ! isThreadRunning();
+        {
+            const ScopedLock l (lock);
+            std::stable_sort (hits.begin(), hits.end(), [] (const Hit& a, const Hit& b) { return a.score > b.score; });
+            shown.assign (hits.begin(), hits.begin() + (long) jmin (hits.size(), (size_t) 10));
+        }
+        status = String (finished ? "Xong: " : "Dang quet: ") + String (done.load()) + " file. Bam de nghe, keo ra FL.";
+        list.updateContent(); list.repaint(); repaint();
+        if (finished) stopTimer();
+    }
+
+    KickBass& proc;
+    File kickFile, folder;
+    TextButton pickKick { "Chon kick" }, pickFolder { "Chon thu muc" }, back { "Quay lai" };
+    ToggleButton midMode { "Tim bass mid" };
+    ListBox list;
+    std::unique_ptr<FileChooser> chooser;
+    CriticalSection lock;
+    std::vector<Hit> hits, shown;
+    std::atomic<int> done { 0 };
+    String status { "Chon kick va thu muc sub hoac bass" };
+    float wanted = 0.2f;
+    double rate = 44100;
+    bool mid = false;
+};
+
+class Editor : public AudioProcessorEditor, public DragAndDropContainer, private Timer
+{
+public:
+    explicit Editor (KickBass& p) : AudioProcessorEditor (p), proc (p), finder (p)
     {
         for (int i = 0; i < numElementsInArray (styles); ++i) box.addItem (styles[i].name, i + 1);
         box.setTextWhenNothingSelected ("Chon style...");
@@ -243,6 +467,9 @@ public:
             info = "Dang nghe... phat nhac co ca kick va bass (6 giay)";
         };
         monoAtt = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (proc.params, "mono", mono);
+        addAndMakeVisible (openFinder);
+        openFinder.onClick = [this] { finder.setVisible (true); finder.toFront (false); };
+        addChildComponent (finder);
         setSize (660, 500);
         startTimerHz (30);
     }
@@ -251,7 +478,7 @@ public:
     {
         g.fillAll (Colour (0xff17191f));
         g.setColour (Colours::white);
-        g.drawText (proc.hasKick ? "Kick: OK" : "Kick: chua co tin hieu sidechain", 230, 12, 300, 26, Justification::left);
+        g.drawText (proc.hasKick ? "Kick: OK" : "Kick: chua co tin hieu", 230, 12, 185, 26, Justification::left);
         g.setColour (Colour (0xff2c303a));
         g.fillRect (20, 215, 620, 16);
         g.setColour (Colour (0xffff8a3d));
@@ -271,6 +498,8 @@ public:
 
     void resized() override
     {
+        finder.setBounds (getLocalBounds());
+        openFinder.setBounds (420, 12, 105, 26);
         box.setBounds (20, 12, 190, 26);
         mono.setBounds (540, 12, 110, 26);
         autoMix.setBounds (20, 245, 110, 30);
@@ -285,6 +514,11 @@ public:
     }
 
 private:
+    bool shouldDropFilesWhenDraggedExternally (const DragAndDropTarget::SourceDetails& d,
+                                               StringArray& files, bool& canMove) override
+    {
+        files.add (d.description.toString()); canMove = false; return true;
+    }
     void set (const char* id, float v)
     {
         auto* p = proc.params.getParameter (id);
@@ -386,6 +620,8 @@ private:
     String info { "Bam Auto Mix roi phat nhac" };
 
     KickBass& proc;
+    Finder finder;
+    TextButton openFinder { "Tim sample" };
     float shown = 0;
     ComboBox box;
     ToggleButton mono { "Mono sub" };
